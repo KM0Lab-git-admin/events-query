@@ -98,7 +98,7 @@ VARIABLES DE ENTORNO (.env)
     IMAGE_GEN_ENABLED=1|0     Genera con IA una portada para eventos que se
                               quedan sin imagen (OpenAI Images API). Por
                               defecto activada.
-    IMAGE_GEN_MODEL=gpt-image-1-mini   Modelo de generación de imágenes.
+    IMAGE_GEN_MODEL=gpt-image-2.6-flare   Modelo de generación de imágenes.
     IMAGE_GEN_QUALITY=low     Calidad (low|medium|high).
     IMAGE_GEN_SIZE=1536x1024  Tamaño (apaisado 3:2 para las cards).
     IMAGE_GEN_MAX_POR_RUN=20  Tope de imágenes generadas por ejecución
@@ -175,14 +175,19 @@ MAX_DETAIL_PAGES_PER_SOURCE = 100  # tope de seguridad de coste por link
 # propia ingesta y se persiste como una imagen más (BINARIOS_STORAGE con
 # URL_Original_Externa = "generated:<modelo>").
 IMAGE_GEN_ENABLED = os.getenv("IMAGE_GEN_ENABLED", "1").lower() not in ("0", "false", "no")
-IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "gpt-image-1-mini")
+IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "gpt-image-2.6-flare")
 IMAGE_GEN_QUALITY = os.getenv("IMAGE_GEN_QUALITY", "low")   # low|medium|high
 IMAGE_GEN_SIZE = os.getenv("IMAGE_GEN_SIZE", "1536x1024")   # apaisado 3:2 (cards)
 IMAGE_GEN_MAX_POR_RUN = int(os.getenv("IMAGE_GEN_MAX_POR_RUN", "20"))
 # La API devuelve PNG pesado; se reencodea a JPEG por debajo de este tope.
 IMAGE_GEN_MAX_BYTES = int(os.getenv("IMAGE_GEN_MAX_BYTES", str(400 * 1024)))
 
-# Tarifa oficial gpt-image-1-mini (USD/imagen): calidad -> (1024x1024, otros tamaños)
+# gpt-image-2.6-flare / sunburst, 13-12-2026, documentación oficial de OpenAI.
+# Se cobran por millón de tokens, no por imagen.
+IMAGE_GEN_USD_PER_M_TEXT = 5.0
+IMAGE_GEN_USD_PER_M_IMAGE_IN = 8.0
+IMAGE_GEN_USD_PER_M_OUTPUT = 30.0
+# Respaldo si la respuesta no trae usage (tarifa antigua gpt-image-1-mini).
 IMAGE_GEN_PRECIOS_USD = {
     "low": (0.005, 0.006),
     "medium": (0.011, 0.015),
@@ -558,8 +563,8 @@ class CostTracker:
         self.global_stats["imagenes"] += n
 
     def add_imagen_generada(self, pob, coste_usd: float):
-        """Una imagen generada con IA (tarifa por imagen, no por tokens).
-        El coste va en coste_extra con su tarifa propia, como los embeddings."""
+        """Una imagen generada con IA. El coste va en coste_extra (tokens
+        de la Images API, o la tarifa fija si la respuesta no trae usage)."""
         for b in (self._bucket(self.by_pob, pob),
                   self._bucket(self.by_op, "imagen_ia"),
                   self._bucket(self.by_pob_op, (pob, "imagen_ia")),
@@ -3195,9 +3200,47 @@ def _image_gen_precio_usd() -> float:
     return cuadrada if IMAGE_GEN_SIZE == "1024x1024" else otro
 
 
-def generar_imagen_ia_evento(oai, ev: MergedEvent) -> Optional[bytes]:
-    """Genera una portada con la Images API de OpenAI. Devuelve los bytes
-    (recomprimidos a JPEG ligero) o None si la API falla: nunca lanza."""
+def _usage_int(obj, *path) -> Optional[int]:
+    cur = obj
+    for key in path:
+        if cur is None:
+            return None
+        if isinstance(cur, dict):
+            cur = cur.get(key)
+        else:
+            cur = getattr(cur, key, None)
+    if cur is None:
+        return None
+    try:
+        return int(cur)
+    except (TypeError, ValueError):
+        return None
+
+
+def _image_gen_coste_usd(usage) -> Optional[float]:
+    """Coste en USD a partir de resp.usage. None si no hay usage."""
+    if usage is None:
+        return None
+    texto = _usage_int(usage, "input_tokens_details", "text_tokens")
+    imagen = _usage_int(usage, "input_tokens_details", "image_tokens")
+    salida = _usage_int(usage, "output_tokens")
+    if texto is None and imagen is None and salida is None:
+        return None
+    texto = texto or 0
+    imagen = imagen or 0
+    salida = salida or 0
+    return (
+        texto * IMAGE_GEN_USD_PER_M_TEXT
+        + imagen * IMAGE_GEN_USD_PER_M_IMAGE_IN
+        + salida * IMAGE_GEN_USD_PER_M_OUTPUT
+    ) / 1_000_000
+
+
+def generar_imagen_ia_evento(oai, ev: MergedEvent) -> tuple[Optional[bytes], float]:
+    """Genera una portada con la Images API de OpenAI.
+
+    Devuelve ``(bytes JPEG, coste_usd)`` o ``(None, 0.0)`` si falla: nunca lanza.
+    """
     try:
         resp = oai.images.generate(model=IMAGE_GEN_MODEL,
                                    prompt=_construir_prompt_imagen(ev),
@@ -3207,13 +3250,17 @@ def generar_imagen_ia_evento(oai, ev: MergedEvent) -> Optional[bytes]:
         b64 = resp.data[0].b64_json if resp.data else None
         if not b64:
             log.warning("    Imagen IA: respuesta sin b64_json")
-            return None
+            return None, 0.0
         content = base64.b64decode(b64)
-        # La API devuelve PNG pesado -> JPEG ligero para disco/blob
-        return _comprimir_imagen_si_hace_falta(content, max_bytes=IMAGE_GEN_MAX_BYTES)
+        usage = getattr(resp, "usage", None)
+        coste = _image_gen_coste_usd(usage)
+        if coste is None:
+            log.warning("    Imagen IA: respuesta sin usage; se usa la tarifa fija")
+            coste = _image_gen_precio_usd()
+        return _comprimir_imagen_si_hace_falta(content, max_bytes=IMAGE_GEN_MAX_BYTES), coste
     except Exception as exc:
         log.warning(f"    Imagen IA no generada ({type(exc).__name__}): {exc}")
-        return None
+        return None, 0.0
 
 
 def _persistir_imagen_evento(conn, http, ev: MergedEvent, pob,
@@ -3294,8 +3341,8 @@ def _generar_imagen_si_falta(conn, oai, http, ev: MergedEvent,
     IA y la persiste como principal. Nunca lanza: un fallo deja el evento sin
     imagen y el cierre de la ingesta lo vuelve a intentar.
 
-    forzar ignora IMAGE_GEN_ENABLED y el tope por ejecución. Lo usa el cierre,
-    que no puede dar la carga por terminada con un evento en blanco."""
+    forzar ignora IMAGE_GEN_ENABLED y el tope por ejecución. Lo usa el cierre;
+    si aun así queda en blanco, se avisa y la carga sigue."""
     if not forzar and not IMAGE_GEN_ENABLED:
         return
     if not forzar and COST.global_stats["imagenes_ia"] >= IMAGE_GEN_MAX_POR_RUN:
@@ -3307,7 +3354,7 @@ def _generar_imagen_si_falta(conn, oai, http, ev: MergedEvent,
                     "WHERE ID_Unico_Evento=%s LIMIT 1", (ev.id_unico,))
         if cur.fetchone():
             return
-    content = generar_imagen_ia_evento(oai, ev)
+    content, coste = generar_imagen_ia_evento(oai, ev)
     if not content:
         return
     try:
@@ -3315,7 +3362,7 @@ def _generar_imagen_si_falta(conn, oai, http, ev: MergedEvent,
                                  orden=0,
                                  url_origen=f"generated:{IMAGE_GEN_MODEL}",
                                  fname_prefix="gen")
-        COST.add_imagen_generada(ev.poblacion, _image_gen_precio_usd())
+        COST.add_imagen_generada(ev.poblacion, coste)
         log.info(f"    Imagen IA generada para '{ev.titulo[:60]}' "
                  f"({len(content):,} bytes)")
     except Exception as exc:
@@ -3323,12 +3370,21 @@ def _generar_imagen_si_falta(conn, oai, http, ev: MergedEvent,
                     f"'{ev.titulo[:50]}': {exc}")
 
 
+def avisar_eventos_sin_portada(titulos: list[str]) -> None:
+    """A failed cover does not abort the run: COST.report still runs after this."""
+    if not titulos:
+        return
+    for titulo in titulos:
+        log.warning(f"Evento sin portada: {titulo}")
+    log.warning(f"{len(titulos)} eventos activos siguen sin imagen")
+
+
 def exigir_portadas_evento(conn, oai, http, target: IngestTarget,
                            poblaciones: list[str]) -> list[str]:
     """Genera la portada de cada evento activo sin archivo en esas poblaciones.
 
-    Devuelve los títulos que siguen sin imagen después del intento. Una carga
-    con esa lista no vacía no puede darse por terminada."""
+    Devuelve los títulos que siguen sin imagen después del intento. El
+    cierre de la carga avisa y sigue: no aborta el registro del gasto."""
     if not poblaciones:
         return []
     marcas = ", ".join(["%s"] * len(poblaciones))
@@ -3385,7 +3441,7 @@ def exigir_portadas_evento(conn, oai, http, target: IngestTarget,
         conn.commit()
         if COST.global_stats["imagenes_ia"] == antes or not principal:
             siguen.append(f"{ev.poblacion}: {titulo}")
-            log.error(f"    Sigue sin portada: {ev.poblacion} / {titulo[:60]}")
+            log.warning(f"    Sigue sin portada: {ev.poblacion} / {titulo[:60]}")
         else:
             log.info(f"    Portada cerrada: {ev.poblacion} / {titulo[:60]}")
     return siguen
@@ -5252,17 +5308,15 @@ def run_db(dry_run: bool, umbral: float, refresh: bool = False,
         log.info(f"RESUMEN DE TARGETS: {resumen['OK']} con cambios · "
                  f"{resumen['SKIP']} sin cambios (skip) · {resumen['ERROR']} con error")
 
-        # Cierre: cada evento activo de las poblaciones de esta carga tiene
-        # portada. Si OpenAI no la entrega, la carga no termina en éxito.
+        # Cierre: cada evento activo de las poblaciones de esta carga debería
+        # tener portada. Si OpenAI no la entrega, se avisa y se sigue: el
+        # gasto del run tiene que quedar registrado igual.
         if not dry_run:
             sin_portada: list[str] = []
             for d in destinos:
                 sin_portada.extend(exigir_portadas_evento(
                     d["conn"], oai, http, d["target"], list(por_poblacion)))
-            if sin_portada:
-                for titulo in sin_portada:
-                    log.error(f"Evento sin portada: {titulo}")
-                sys.exit(f"{len(sin_portada)} eventos activos siguen sin imagen")
+            avisar_eventos_sin_portada(sin_portada)
 
         COST.report()
 

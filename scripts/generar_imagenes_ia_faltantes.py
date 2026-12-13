@@ -3,7 +3,7 @@ que ya están en BD pero no tienen ninguna imagen.
 
 Recorre los eventos ACTIVO sin fila en BINARIOS_STORAGE y, para cada uno,
 ejecuta el mismo camino que el hook de la ingesta (_generar_imagen_si_falta):
-genera con OpenAI Images API (gpt-image-1-mini por defecto) y persiste como
+genera con OpenAI Images API (gpt-image-2.6-flare por defecto) y persiste como
 imagen principal (disco local o PUT a la API + IMAGENES_BLOB, según --target),
 actualizando EVENTOS_MASTER.Imagen_Principal_URL.
 
@@ -15,7 +15,7 @@ USO
     python scripts/generar_imagenes_ia_faltantes.py --limit 5 --dry-run
 
 El tope de generadas por ejecución es IMAGE_GEN_MAX_POR_RUN (defecto 20);
---limit lo reduce. Coste estimado por imagen: ~$0,006 (low, 1536x1024).
+--limit lo reduce. El coste es el de los tokens que devuelve cada respuesta.
 """
 import argparse
 import sys
@@ -115,8 +115,8 @@ def main() -> None:
         print(f"  OK [{ev.poblacion}] {ev.titulo[:60]}")
 
     http.close()
-    coste = generadas * ia._image_gen_precio_usd()
-    print(f"\nGeneradas: {generadas} | Coste estimado: ${coste:.4f} USD")
+    coste = ia.COST.global_stats.get("coste_extra", 0.0)
+    print(f"\nGeneradas: {generadas} | Coste: ${coste:.4f} USD")
     conn.close()
 
 
