@@ -141,6 +141,9 @@ allowed_origins = [
 allowed_origin_regex = (
     r"https://[a-z0-9-]+--char-con-todos\.lovable\.app"
     r"|https://km0lab(?:-[a-z0-9]+)*-albertmalleu-5824s-projects\.vercel\.app"
+    # El Viajero Animalista: previews del proyecto de Lovable que lee /api/v1/animalista
+    r"|https://[a-z0-9-]+--e798f258-1ecd-43db-9390-e41ef7e1d84a\.lovable\.app"
+    r"|https://e798f258-1ecd-43db-9390-e41ef7e1d84a\.lovableproject\.com"
     r"|http://localhost:\d+"
 )
 

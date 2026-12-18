@@ -74,3 +74,6 @@ scripts/.ingest.lock
 
 # Carteles reducidos: caché local, no se sube
 static/images/.derivatives/
+
+# El Viajero Animalista: carpeta de trabajo del crawl (caché y resultados)
+.animalista/
