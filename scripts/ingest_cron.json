@@ -1,5 +1,10 @@
 {
-  "poblaciones": ["Malgrat de Mar"],
+  "poblaciones": [
+    "Malgrat de Mar",
+    "Breda",
+    "Hostalric",
+    "Riells i Viabrea"
+  ],
   "modelo": "gpt-4.1-mini",
   "max_items": null,
   "refresh": false
